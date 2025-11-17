@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Secure P2P Chat – Password Rooms + Nicknames</title>
+<style>
+  body { font-family: Arial; background:#111; color:white; padding:20px; }
+  #chat { width:100%; height:300px; background:#222; padding:10px; overflow:auto; }
+  input, button { padding:10px; margin:5px; }
+  textarea { width:100%; }
+</style>
+</head>
+<body>
+
+<h2>Secure Password-Protected Chat Room</h2>
+
+<input id="nickname" placeholder="Your nickname"><br>
+<input id="room" placeholder="Room name"><br>
+<input id="password" type="password" placeholder="Room password"><br>
+
+<p><b>Your encrypted room code:</b></p>
+<textarea id="localOffer" rows="5"></textarea><br>
+<button onclick="createEncryptedOffer()">Create Room Code</button>
+
+<p><b>Enter their encrypted room code:</b></p>
+<textarea id="remoteOffer" rows="5"></textarea><br>
+<button onclick="connect()">Join Room</button>
+
+<div id="chat"></div>
+
+<input id="msgBox" placeholder="Type message..." />
+<button onclick="sendMessage()">Send</button>
+
+<script>
+let pc = new RTCPeerConnection();
+let channel;
+let myNickname = "";
+let theirNickname = "";
+
+// Crypto helpers
+async function getKey(password, salt) {
+    let enc = new TextEncoder();
+    let keyMaterial = await crypto.subtle.importKey(
+        "raw", enc.encode(password), { name: "PBKDF2" }, false, ["deriveKey"]
+    );
+    return crypto.subtle.deriveKey(
+        {
+            name: "PBKDF2",
+            salt: salt,
+            iterations: 100000,
+            hash: "SHA-256"
+        },
+        keyMaterial,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+    );
+}
+
+async function encrypt(text, password) {
+    let enc = new TextEncoder();
+    let salt = crypto.getRandomValues(new Uint8Array(16));
+    let iv = crypto.getRandomValues(new Uint8Array(12));
+    let key = await getKey(password, salt);
+    let ciphertext = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: iv }, key, enc.encode(text)
+    );
+    return btoa(JSON.stringify({
+        salt: Array.from(salt),
+        iv: Array.from(iv),
+        data: Array.from(new Uint8Array(ciphertext))
+    }));
+}
+
+async function decrypt(b64, password) {
+    let obj = JSON.parse(atob(b64));
+    let salt = new Uint8Array(obj.salt);
+    let iv = new Uint8Array(obj.iv);
+    let data = new Uint8Array(obj.data);
+    let key = await getKey(password, salt);
+    let plaintext = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: iv }, key, data
+    );
+    return new TextDecoder().decode(plaintext);
+}
+
+// WebRTC events
+pc.ondatachannel = e => {
+  channel = e.channel;
+
+  channel.onmessage = msg => {
+    try {
+      let parsed = JSON.parse(msg.data);
+
+      // Handle nickname exchange
+      if (parsed.type === "nickname") {
+        theirNickname = parsed.value;
+        document.querySelector("#chat").innerHTML +=
+          `<p><i>${theirNickname} joined the chat</i></p>`;
+        return;
+      }
+    } catch (e) {}
+
+    // Normal chat message
+    document.querySelector("#chat").innerHTML +=
+      `<p><b>${theirNickname || "Them"}:</b> ${msg.data}</p>`;
+  };
+
+  // Send my nickname once channel opens
+  channel.onopen = () => {
+    channel.send(JSON.stringify({ type: "nickname", value: myNickname }));
+  };
+};
+
+async function createEncryptedOffer() {
+    myNickname = document.querySelector("#nickname").value;
+    let room = document.querySelector("#room").value;
+    let pass = document.querySelector("#password").value;
+
+    channel = pc.createDataChannel("chat");
+
+    channel.onopen = () => {
+      channel.send(JSON.stringify({ type: "nickname", value: myNickname }));
+    };
+
+    channel.onmessage = msg => {
+      try {
+        let parsed = JSON.parse(msg.data);
+        if (parsed.type === "nickname") {
+          theirNickname = parsed.value;
+          document.querySelector("#chat").innerHTML +=
+            `<p><i>${theirNickname} joined the chat</i></p>`;
+          return;
+        }
+      } catch (e) {}
+
+      document.querySelector("#chat").innerHTML +=
+        `<p><b>${theirNickname || "Them"}:</b> ${msg.data}</p>`;
+    };
+
+    let offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    let payload = JSON.stringify({
+        room: room,
+        sdp: offer
+    });
+
+    let encrypted = await encrypt(payload, pass);
+    document.querySelector("#localOffer").value = encrypted;
+}
+
+async function connect() {
+    myNickname = document.querySelector("#nickname").value;
+
+    let pass = document.querySelector("#password").value;
+    let encrypted = document.querySelector("#remoteOffer").value;
+
+    try {
+        let decrypted = await decrypt(encrypted, pass);
+        let obj = JSON.parse(decrypted);
+
+        await pc.setRemoteDescription(obj.sdp);
+        let answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+
+        let encryptedAnswer = await encrypt(JSON.stringify({ sdp: answer }), pass);
+        alert("Send this back to them:\n\n" + encryptedAnswer);
+
+    } catch (e) {
+        alert("❌ Incorrect password or invalid room code!");
+    }
+}
+
+function sendMessage() {
+  let msg = document.querySelector("#msgBox").value;
+  channel.send(msg);
+  document.querySelector("#chat").innerHTML +=
+    `<p><b>${myNickname || "You"}:</b> ${msg}</p>`;
+}
+</script>
+
+</body>
+</html>
